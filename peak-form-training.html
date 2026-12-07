@@ -1,0 +1,697 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Peak Form Training: Session Booking</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  body { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+  .toast-in { animation: toastIn .18s ease-out; }
+  @keyframes toastIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+</style>
+</head>
+<body class="bg-slate-100 text-slate-900 min-h-screen">
+<div id="app"></div>
+<div id="toasts" class="fixed bottom-4 right-4 left-4 sm:left-auto z-50 flex flex-col items-end gap-2 pointer-events-none" aria-live="polite"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  // ===================== CONSTANTS & DATE HELPERS =====================
+  const HOUR = 60 * 60 * 1000;
+  const SLOT_HOURS = [7, 12, 17, 18];
+  const DEDUCTING = ['Completed', 'No-Show', 'Late Cancelled'];
+  const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+  const TODAY = (function () { const d = new Date(); d.setHours(0, 0, 0, 0); return d; })();
+  function at(dayOffset, hour) {
+    return new Date(TODAY.getFullYear(), TODAY.getMonth(), TODAY.getDate() + dayOffset, hour, 0, 0, 0).getTime();
+  }
+  const DEFAULT_CLOCK = at(0, 8);
+
+  function fmtTime(ms) {
+    const d = new Date(ms);
+    let h = d.getHours();
+    const ap = h >= 12 ? 'PM' : 'AM';
+    h = h % 12 || 12;
+    return h + ':' + String(d.getMinutes()).padStart(2, '0') + ' ' + ap;
+  }
+  function fmtDay(ms) { const d = new Date(ms); return DAYS[d.getDay()] + ', ' + MONTHS[d.getMonth()] + ' ' + d.getDate(); }
+  function fmtDT(ms) { return fmtDay(ms) + ', ' + fmtTime(ms); }
+  function dayOffsetOf(ms) {
+    const d = new Date(ms); d.setHours(0, 0, 0, 0);
+    return Math.round((d.getTime() - TODAY.getTime()) / (24 * HOUR));
+  }
+  function hoursUntil(ms) { return Math.round(((ms - state.clock) / HOUR) * 10) / 10; }
+  function relText(ms) {
+    const h = hoursUntil(ms);
+    if (h <= 0) return 'Start time has passed';
+    if (h < 48) return 'Starts in ' + h + (h === 1 ? ' hour' : ' hours');
+    return 'Starts in ' + Math.floor(h / 24) + ' days';
+  }
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  // ===================== USERS =====================
+  const USERS = [
+    { id: 'trainer', name: 'Jordan Reyes', label: 'Jordan Reyes (Trainer)', role: 'trainer' },
+    { id: 'maya', name: 'Maya Chen', label: 'Maya Chen', role: 'client', email: 'maya@example.com', phone: '555-0141' },
+    { id: 'derek', name: 'Derek Owens', label: 'Derek Owens', role: 'client', email: 'derek@example.com', phone: '555-0152' },
+    { id: 'priya', name: 'Priya Shah', label: 'Priya Shah', role: 'client', email: 'priya@example.com', phone: '555-0163' }
+  ];
+  const CLIENTS = USERS.filter(u => u.role === 'client');
+  const TRAINER_ID = 'trainer';
+  function userById(id) { return USERS.find(u => u.id === id); }
+
+  // ===================== SEED DATA =====================
+  function seedState() {
+    const slots = [];
+    for (let d = 0; d <= 13; d++) {
+      for (const h of SLOT_HOURS) {
+        slots.push({ id: 'SL-' + d + '-' + h, start: at(d, h), blocked: d === 3 && h === 17 });
+      }
+    }
+    const packages = [
+      { id: 'PKG-01', clientId: 'maya', purchased: 10, recordedAt: at(-25, 9), status: 'Active' },
+      { id: 'PKG-02', clientId: 'derek', purchased: 5, recordedAt: at(-16, 9), status: 'Active' },
+      { id: 'PKG-03', clientId: 'priya', purchased: 5, recordedAt: at(-45, 9), status: 'Used Up' }
+    ];
+    const sessions = [];
+    let n = 0;
+    function add(clientId, packageId, dayOffset, hour, status) {
+      sessions.push({ id: 'SES-' + String(++n).padStart(3, '0'), clientId, packageId, start: at(dayOffset, hour), status });
+    }
+    [-21, -18, -15, -12, -9, -6].forEach(d => add('maya', 'PKG-01', d, 7, 'Completed'));
+    add('maya', 'PKG-01', -4, 7, 'No-Show');
+    add('maya', 'PKG-01', -1, 17, 'Booked');
+    add('maya', 'PKG-01', 1, 7, 'Booked');
+    [-14, -10, -7, -3].forEach(d => add('derek', 'PKG-02', d, 12, 'Completed'));
+    add('derek', 'PKG-02', 2, 12, 'Booked');
+    [-40, -35, -30, -25, -20].forEach(d => add('priya', 'PKG-03', d, 18, 'Completed'));
+
+    return { clock: DEFAULT_CLOCK, slots, packages, sessions, messages: [], nextSession: n + 1, nextPackage: 4, nextMessage: 1 };
+  }
+
+  let state = seedState();
+  const ui = { userId: null, trainerTab: 'schedule', schedMode: 'day', schedDay: 0, modal: null };
+
+  // ===================== DERIVED VALUES (never stored) =====================
+  function pkgById(id) { return state.packages.find(p => p.id === id); }
+  function sessionsOfPkg(pkg) { return state.sessions.filter(s => s.packageId === pkg.id); }
+  function sessionsRemaining(pkg) {
+    return pkg.purchased - sessionsOfPkg(pkg).filter(s => DEDUCTING.includes(s.status)).length;
+  }
+  function bookableBalance(pkg) {
+    return sessionsRemaining(pkg) - sessionsOfPkg(pkg).filter(s => s.status === 'Booked').length;
+  }
+  function activePkg(clientId) { return state.packages.find(p => p.clientId === clientId && p.status === 'Active'); }
+  function latestPkg(clientId) {
+    const list = state.packages.filter(p => p.clientId === clientId);
+    return list.length ? list[list.length - 1] : null;
+  }
+  function bookedSessionAt(start) { return state.sessions.find(s => s.start === start && s.status === 'Booked'); }
+  // Slot display state: Open, Blocked, Booked (or Past for an unbooked slot whose time has gone by)
+  function slotState(slot) {
+    if (slot.blocked) return 'Blocked';
+    if (bookedSessionAt(slot.start)) return 'Booked';
+    if (slot.start > state.clock) return 'Open';
+    return 'Past';
+  }
+
+  // ===================== MESSAGES & TOASTS =====================
+  function sendMessage(userId, text) {
+    state.messages.push({ id: state.nextMessage++, userId, text, at: state.clock, dismissed: false });
+  }
+  function toast(text, type) {
+    const colors = type === 'error' ? 'bg-red-600' : type === 'info' ? 'bg-slate-800' : 'bg-emerald-600';
+    const icon = type === 'error' ? '⛔' : type === 'info' ? 'ℹ️' : '✅';
+    const el = document.createElement('div');
+    el.className = 'toast-in pointer-events-auto max-w-sm w-full sm:w-auto rounded-lg shadow-lg px-4 py-3 text-sm font-semibold text-white flex gap-2 ' + colors;
+    el.setAttribute('role', type === 'error' ? 'alert' : 'status');
+    el.innerHTML = '<span aria-hidden="true">' + icon + '</span><span>' + esc(text) + '</span>';
+    document.getElementById('toasts').appendChild(el);
+    setTimeout(() => {
+      el.style.transition = 'opacity .3s'; el.style.opacity = '0';
+      setTimeout(() => el.remove(), 300);
+    }, type === 'error' ? 4500 : 3000);
+  }
+
+  // ===================== BUSINESS RULES / ACTIONS =====================
+  // Called after any deduction (Completed, No-Show, Late Cancelled)
+  function afterDeduction(pkg) {
+    const remaining = sessionsRemaining(pkg);
+    const client = userById(pkg.clientId);
+    if (remaining === 2) {
+      sendMessage(pkg.clientId, 'Renewal reminder: you have 2 sessions remaining in package ' + pkg.id + '. Contact Jordan Reyes to renew your package.');
+      sendMessage(TRAINER_ID, 'Renewal prompt: ' + client.name + ' has 2 sessions remaining in package ' + pkg.id + '.');
+    }
+    if (remaining <= 0 && pkg.status === 'Active') pkg.status = 'Used Up';
+  }
+
+  function bookSlot(slotId) {
+    const user = currentUser();
+    if (!user || user.role !== 'client') return;
+    const pkg = activePkg(user.id);
+    if (!pkg) return toast('Booking blocked: you have no Active package. Ask your trainer to record a new package.', 'error');
+    if (bookableBalance(pkg) <= 0) return toast('Booking blocked: your Bookable Balance is 0.', 'error');
+    const slot = state.slots.find(s => s.id === slotId);
+    if (!slot || slotState(slot) !== 'Open') return toast('Booking blocked: this slot is not Open.', 'error');
+    state.sessions.push({
+      id: 'SES-' + String(state.nextSession++).padStart(3, '0'),
+      clientId: user.id, packageId: pkg.id, start: slot.start, status: 'Booked'
+    });
+    toast('Session booked');
+    render();
+  }
+
+  function clientCancel(sessionId) {
+    const s = state.sessions.find(x => x.id === sessionId);
+    if (!s || s.status !== 'Booked') return;
+    if (s.start <= state.clock) return toast('Cannot cancel: this session\'s start time has passed.', 'error');
+    const late = s.start - state.clock < 24 * HOUR;
+    openModal({
+      title: late ? 'Late cancellation' : 'Cancel session',
+      body: 'Session: <b>' + esc(fmtDT(s.start)) + '</b><br>It starts in <b>' + hoursUntil(s.start) + ' hours</b> (Demo Clock: ' + esc(fmtDT(state.clock)) + ').<br><br>' +
+        (late
+          ? '<span class="font-semibold text-orange-700">This is less than 24 hours before the start. It will be marked Late Cancelled and 1 session will be deducted from your package.</span>'
+          : '<span class="font-semibold text-emerald-700">This is 24 hours or more before the start. It will be marked Cancelled and no session will be deducted.</span>'),
+      confirmLabel: late ? 'Late cancel (deduct 1)' : 'Cancel session',
+      danger: late,
+      onConfirm: function () {
+        if (s.status !== 'Booked') return;
+        if (s.start <= state.clock) return toast('Cannot cancel: this session\'s start time has passed.', 'error');
+        const isLate = s.start - state.clock < 24 * HOUR;
+        s.status = isLate ? 'Late Cancelled' : 'Cancelled';
+        if (isLate) {
+          afterDeduction(pkgById(s.packageId));
+          toast('Session late cancelled — 1 session deducted');
+        } else {
+          toast('Session cancelled — no session deducted');
+        }
+      }
+    });
+  }
+
+  function trainerCancelSession(s, viaBlock) {
+    s.status = 'Cancelled';
+    sendMessage(s.clientId, viaBlock
+      ? 'Your session on ' + fmtDT(s.start) + ' was cancelled because Jordan Reyes is no longer available at that time. No session was deducted from your package.'
+      : 'Your session on ' + fmtDT(s.start) + ' was cancelled by your trainer, Jordan Reyes. No session was deducted from your package.');
+  }
+
+  function trainerCancel(sessionId) {
+    const s = state.sessions.find(x => x.id === sessionId);
+    if (!s || s.status !== 'Booked') return;
+    const client = userById(s.clientId);
+    openModal({
+      title: 'Cancel client session',
+      body: 'Cancel <b>' + esc(client.name) + '</b>\'s session on <b>' + esc(fmtDT(s.start)) + '</b>?<br><br>It will be marked Cancelled, no session will be deducted, the slot will become available again, and ' + esc(client.name) + ' will receive a message.',
+      confirmLabel: 'Cancel session',
+      danger: true,
+      onConfirm: function () {
+        if (s.status !== 'Booked') return;
+        trainerCancelSession(s, false);
+        toast('Session cancelled — ' + client.name + ' was messaged');
+      }
+    });
+  }
+
+  function markOutcome(sessionId, outcome) {
+    const s = state.sessions.find(x => x.id === sessionId);
+    if (!s || s.status !== 'Booked') return;
+    if (s.start > state.clock) return toast('Cannot mark an outcome before the session start time.', 'error');
+    s.status = outcome;
+    const pkg = pkgById(s.packageId);
+    afterDeduction(pkg);
+    toast('Marked ' + outcome + ' — 1 session deducted for ' + userById(s.clientId).name);
+    render();
+  }
+
+  function blockSlot(slotId) {
+    const slot = state.slots.find(s => s.id === slotId);
+    if (!slot) return;
+    if (slot.start <= state.clock) return toast('Cannot block a slot whose start time has passed.', 'error');
+    const st = slotState(slot);
+    if (st === 'Blocked') return;
+    if (st === 'Booked') {
+      const s = bookedSessionAt(slot.start);
+      const client = userById(s.clientId);
+      openModal({
+        title: 'Block a booked slot',
+        body: '<b>' + esc(client.name) + '</b> has a Booked session on <b>' + esc(fmtDT(slot.start)) + '</b>.<br><br>Blocking this slot will mark that session Cancelled (no session deducted) and send ' + esc(client.name) + ' a message.',
+        confirmLabel: 'Confirm block',
+        danger: true,
+        onConfirm: function () {
+          const b = bookedSessionAt(slot.start);
+          if (b) trainerCancelSession(b, true);
+          slot.blocked = true;
+          toast('Slot blocked — ' + client.name + '\'s session cancelled and client messaged');
+        }
+      });
+      return;
+    }
+    slot.blocked = true;
+    toast('Slot blocked');
+    render();
+  }
+
+  function unblockSlot(slotId) {
+    const slot = state.slots.find(s => s.id === slotId);
+    if (!slot || !slot.blocked) return;
+    if (bookedSessionAt(slot.start)) return toast('Cannot unblock: this slot has a Booked session.', 'error');
+    slot.blocked = false;
+    toast('Slot unblocked');
+    render();
+  }
+
+  function recordPackage() {
+    const clientId = document.getElementById('pkgClient').value;
+    const count = Number(document.getElementById('pkgCount').value);
+    const client = userById(clientId);
+    if (!client) return toast('Choose a client.', 'error');
+    if (activePkg(clientId)) return toast('Blocked: ' + client.name + ' already has an Active package.', 'error');
+    if (!Number.isInteger(count) || count < 1 || count > 10) return toast('Package size must be a whole number from 1 to 10.', 'error');
+    const id = 'PKG-' + String(state.nextPackage++).padStart(2, '0');
+    state.packages.push({ id, clientId, purchased: count, recordedAt: state.clock, status: 'Active' });
+    toast('Package ' + id + ' recorded: ' + count + ' sessions for ' + client.name);
+    render();
+  }
+
+  // ===================== MODAL =====================
+  function openModal(cfg) { ui.modal = cfg; render(); }
+  function closeModal() { ui.modal = null; render(); }
+
+  // ===================== UI HELPERS =====================
+  function currentUser() { return ui.userId ? userById(ui.userId) : null; }
+
+  const BADGE = {
+    'Booked': 'bg-blue-600 text-white',
+    'Completed': 'bg-emerald-600 text-white',
+    'No-Show': 'bg-red-600 text-white',
+    'Cancelled': 'bg-slate-500 text-white',
+    'Late Cancelled': 'bg-orange-500 text-white',
+    'Active': 'bg-emerald-600 text-white',
+    'Used Up': 'bg-rose-700 text-white',
+    'Open': 'bg-emerald-100 text-emerald-800 ring-2 ring-emerald-500',
+    'Blocked': 'bg-slate-900 text-white'
+  };
+  function badge(status) {
+    if (status === 'Past') return '<span class="text-xs font-medium text-slate-400">Past</span>';
+    return '<span class="inline-flex items-center whitespace-nowrap rounded-full px-2.5 py-0.5 text-xs font-bold shadow-sm ' + (BADGE[status] || 'bg-slate-200') + '">' + esc(status) + '</span>';
+  }
+  function btn(label, action, id, variant, extra) {
+    const styles = {
+      primary: 'bg-orange-500 hover:bg-orange-600 text-white',
+      dark: 'bg-slate-900 hover:bg-slate-700 text-white',
+      success: 'bg-emerald-600 hover:bg-emerald-700 text-white',
+      danger: 'bg-red-600 hover:bg-red-700 text-white',
+      outline: 'bg-white hover:bg-slate-50 text-slate-800 ring-1 ring-slate-300',
+      ghost: 'bg-slate-700 hover:bg-slate-600 text-white'
+    };
+    return '<button type="button" data-action="' + action + '"' + (id ? ' data-id="' + esc(id) + '"' : '') +
+      ' class="rounded-md px-3 py-1.5 text-xs sm:text-sm font-semibold transition ' + (styles[variant] || styles.outline) + ' ' + (extra || '') + '">' + label + '</button>';
+  }
+  function card(inner, extra) { return '<section class="bg-white rounded-xl shadow-sm ring-1 ring-slate-200 p-4 sm:p-5 ' + (extra || '') + '">' + inner + '</section>'; }
+  function h2(text, right) {
+    return '<div class="flex flex-wrap items-center justify-between gap-2 mb-3"><h2 class="text-lg font-bold">' + text + '</h2>' + (right || '') + '</div>';
+  }
+
+  // ===================== RENDER: HEADER =====================
+  function renderHeader() {
+    const user = currentUser();
+    return '<header class="bg-slate-900 text-white shadow">' +
+      '<div class="max-w-7xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">' +
+        '<div class="flex items-center gap-3">' +
+          '<div class="h-10 w-10 rounded-lg bg-orange-500 flex items-center justify-center font-black">PF</div>' +
+          '<div><div class="font-extrabold leading-tight">Peak Form Training</div><div class="text-xs text-slate-300">Session Booking</div></div>' +
+        '</div>' +
+        '<div class="flex flex-wrap items-center gap-2 bg-slate-800 rounded-lg px-3 py-2">' +
+          '<div class="mr-1"><div class="text-[10px] uppercase tracking-wider text-orange-300 font-bold">Demo Clock</div>' +
+          '<div class="font-mono font-semibold text-sm sm:text-base" data-testid="demo-clock">' + esc(fmtDT(state.clock)) + '</div></div>' +
+          btn('+1 hour', 'clock-hour', null, 'ghost') +
+          btn('+1 day', 'clock-day', null, 'ghost') +
+          btn('Reset Clock', 'clock-reset', null, 'ghost') +
+        '</div>' +
+        '<div class="flex flex-wrap items-center gap-2">' +
+          btn('Reset demo data', 'reset-data', null, 'primary') +
+          (user
+            ? '<span class="text-sm text-slate-200 px-1">Logged in as <b class="text-white">' + esc(user.label) + '</b></span>' + btn('Log out', 'logout', null, 'outline')
+            : '') +
+        '</div>' +
+      '</div></header>';
+  }
+
+  // ===================== RENDER: LOGIN =====================
+  function renderLogin() {
+    return '<main class="max-w-md mx-auto px-4 py-12">' +
+      card(
+        '<h1 class="text-2xl font-extrabold mb-1">Welcome</h1>' +
+        '<p class="text-sm text-slate-500 mb-5">Choose a user profile to continue.</p>' +
+        '<label for="loginUser" class="block text-sm font-semibold mb-1">User profile</label>' +
+        '<select id="loginUser" class="w-full rounded-md border border-slate-300 px-3 py-2 mb-4 bg-white focus:outline-none focus:ring-2 focus:ring-orange-500">' +
+          USERS.map(u => '<option value="' + u.id + '">' + esc(u.label) + '</option>').join('') +
+        '</select>' +
+        '<button type="button" data-action="login" class="w-full rounded-md bg-orange-500 hover:bg-orange-600 text-white font-bold py-2.5">Log in</button>' +
+        '<p class="text-xs text-slate-400 mt-4">Prototype: no passwords, no payments. All data is kept in memory only.</p>'
+      ) + '</main>';
+  }
+
+  // ===================== RENDER: MESSAGE BANNER =====================
+  function renderMessages() {
+    const msgs = state.messages.filter(m => m.userId === ui.userId && !m.dismissed).sort((a, b) => b.id - a.id);
+    return '<section class="bg-amber-50 ring-1 ring-amber-300 rounded-xl p-4 mb-5" aria-label="Messages">' +
+      '<div class="flex items-center gap-2 mb-2"><span aria-hidden="true">✉️</span><h2 class="font-bold text-amber-900">Messages (simulated email/text)</h2>' +
+      '<span class="ml-1 rounded-full bg-amber-500 text-white text-xs font-bold px-2 py-0.5">' + msgs.length + '</span></div>' +
+      (msgs.length
+        ? '<ul class="space-y-2">' + msgs.map(m =>
+            '<li class="flex flex-col sm:flex-row sm:items-start gap-2 bg-white rounded-lg ring-1 ring-amber-200 px-3 py-2">' +
+              '<div class="flex-1"><div class="text-xs font-semibold text-amber-700">' + esc(fmtDT(m.at)) + '</div>' +
+              '<div class="text-sm">' + esc(m.text) + '</div></div>' +
+              btn('Dismiss', 'dismiss', String(m.id), 'outline', 'self-start') +
+            '</li>').join('') + '</ul>'
+        : '<p class="text-sm text-amber-800/70">No new messages.</p>') +
+      '</section>';
+  }
+
+  // ===================== RENDER: CLIENT =====================
+  function renderClient(user) {
+    const active = activePkg(user.id);
+    const pkg = active || latestPkg(user.id);
+
+    // Package card
+    let pkgHtml = h2('My package', pkg ? badge(pkg.status) : '');
+    if (pkg) {
+      const stat = (label, val, color) =>
+        '<div class="rounded-lg bg-slate-50 ring-1 ring-slate-200 p-3 text-center"><div class="text-3xl font-black ' + color + '">' + val + '</div><div class="text-xs font-semibold text-slate-500 mt-1">' + label + '</div></div>';
+      pkgHtml += '<div class="text-sm text-slate-500 mb-3">' + esc(pkg.id) + ' · recorded ' + esc(fmtDay(pkg.recordedAt)) + '</div>' +
+        '<div class="grid grid-cols-3 gap-2">' +
+          stat('Sessions Purchased', pkg.purchased, 'text-slate-800') +
+          stat('Sessions Remaining', sessionsRemaining(pkg), 'text-blue-700') +
+          stat('Bookable Balance', active ? bookableBalance(pkg) : 0, 'text-orange-600') +
+        '</div>';
+    } else {
+      pkgHtml += '<p class="text-sm text-slate-500">No package on record.</p>';
+    }
+    if (!active) {
+      pkgHtml += '<div class="mt-3 rounded-lg bg-red-50 ring-1 ring-red-300 text-red-800 text-sm font-semibold p-3">You have no Active package, so booking is blocked. Ask Jordan to record a new package.</div>';
+    } else if (bookableBalance(active) <= 0) {
+      pkgHtml += '<div class="mt-3 rounded-lg bg-orange-50 ring-1 ring-orange-300 text-orange-800 text-sm font-semibold p-3">Your Bookable Balance is 0, so booking is blocked. Every remaining session is already booked.</div>';
+    }
+
+    // My sessions
+    const mine = state.sessions.filter(s => s.clientId === user.id);
+    const booked = mine.filter(s => s.status === 'Booked').sort((a, b) => a.start - b.start);
+    const history = mine.filter(s => s.status !== 'Booked').sort((a, b) => b.start - a.start);
+
+    let sessHtml = h2('My booked sessions');
+    sessHtml += booked.length
+      ? '<ul class="divide-y divide-slate-100">' + booked.map(s => {
+          const passed = s.start <= state.clock;
+          return '<li class="py-2.5 flex items-center justify-between gap-3">' +
+            '<div><div class="font-semibold">' + esc(fmtDay(s.start)) + '</div>' +
+            '<div class="text-sm text-slate-600">' + esc(fmtTime(s.start)) + ' · 60 min</div>' +
+            '<div class="text-xs mt-0.5 ' + (passed ? 'text-amber-700 font-semibold' : 'text-slate-500') + '">' +
+              (passed ? 'Start time has passed — awaiting trainer outcome' : esc(relText(s.start))) + '</div></div>' +
+            '<div class="flex flex-col items-end gap-1.5">' + badge(s.status) +
+              btn('Cancel', 'client-cancel', s.id, 'outline', passed ? 'opacity-50' : '') + '</div>' +
+          '</li>';
+        }).join('') + '</ul>'
+      : '<p class="text-sm text-slate-500">You have no booked sessions.</p>';
+
+    let histHtml = h2('Session history');
+    histHtml += history.length
+      ? '<ul class="divide-y divide-slate-100 max-h-72 overflow-y-auto pr-1">' + history.map(s =>
+          '<li class="py-2 flex items-center justify-between gap-3 text-sm"><span>' + esc(fmtDT(s.start)) + '</span>' + badge(s.status) + '</li>').join('') + '</ul>'
+      : '<p class="text-sm text-slate-500">No past sessions yet.</p>';
+
+    // Availability
+    const startDay = Math.max(0, dayOffsetOf(state.clock));
+    let days = '';
+    for (let d = startDay; d <= 13; d++) {
+      const daySlots = state.slots.filter(s => dayOffsetOf(s.start) === d && s.start > state.clock).sort((a, b) => a.start - b.start);
+      if (!daySlots.length) continue;
+      days += '<div class="rounded-lg ring-1 ring-slate-200 p-3 bg-slate-50">' +
+        '<div class="font-bold mb-2">' + esc(fmtDay(daySlots[0].start)) + '</div>' +
+        '<ul class="space-y-1.5">' + daySlots.map(slot => {
+          const st = slotState(slot);
+          const own = st === 'Booked' && bookedSessionAt(slot.start).clientId === user.id;
+          return '<li class="flex items-center justify-between gap-2 bg-white rounded-md ring-1 ring-slate-200 px-2.5 py-1.5">' +
+            '<span class="text-sm font-medium w-20">' + esc(fmtTime(slot.start)) + '</span>' +
+            '<span class="flex-1">' + badge(st) + (own ? ' <span class="text-xs font-semibold text-blue-700">(you)</span>' : '') + '</span>' +
+            (st === 'Open' ? btn('Book', 'book', slot.id, 'primary') : '<span class="text-xs text-slate-400 w-12 text-right">—</span>') +
+          '</li>';
+        }).join('') + '</ul></div>';
+    }
+    const availHtml = h2('Availability', '<span class="text-xs text-slate-500">All sessions are one-on-one, 60 minutes</span>') +
+      (days ? '<div class="grid sm:grid-cols-2 xl:grid-cols-3 gap-3">' + days + '</div>' : '<p class="text-sm text-slate-500">No upcoming slots in the schedule.</p>');
+
+    return '<div class="grid lg:grid-cols-3 gap-5">' +
+      '<div class="space-y-5">' + card(pkgHtml) + card(sessHtml) + card(histHtml) + '</div>' +
+      '<div class="lg:col-span-2">' + card(availHtml) + '</div>' +
+    '</div>';
+  }
+
+  // ===================== RENDER: TRAINER =====================
+  function rowsForDay(offset) {
+    const dayStart = at(offset, 0), dayEnd = at(offset + 1, 0);
+    const slots = state.slots.filter(s => s.start >= dayStart && s.start < dayEnd);
+    const sess = state.sessions.filter(s => s.start >= dayStart && s.start < dayEnd);
+    const times = Array.from(new Set(slots.map(s => s.start).concat(sess.map(s => s.start)))).sort((a, b) => a - b);
+    return times.map(t => {
+      const slot = slots.find(s => s.start === t) || null;
+      const sessions = sess.filter(s => s.start === t).sort((a, b) => (a.status === 'Booked' ? -1 : 0) - (b.status === 'Booked' ? -1 : 0));
+      const st = slot ? slotState(slot) : (sessions.some(s => s.status === 'Booked') ? 'Booked' : 'Past');
+      return { start: t, slot, sessions, st };
+    });
+  }
+
+  function slotButtons(row, compact) {
+    const out = [];
+    if (row.slot && row.slot.blocked) out.push(btn('Unblock', 'unblock', row.slot.id, 'outline'));
+    else if (row.slot && row.start > state.clock) out.push(btn(compact ? 'Block' : 'Block slot', 'block', row.slot.id, 'dark'));
+    return out.join('');
+  }
+
+  function sessionButtons(s) {
+    if (s.status !== 'Booked') return '';
+    const out = [];
+    if (s.start <= state.clock) {
+      out.push(btn('Mark Completed', 'mark-completed', s.id, 'success'));
+      out.push(btn('Mark No-Show', 'mark-noshow', s.id, 'danger'));
+    }
+    out.push(btn('Cancel session', 'trainer-cancel', s.id, 'outline'));
+    return out.join('');
+  }
+
+  function sessionLine(s) {
+    const pkg = pkgById(s.packageId);
+    return '<div class="flex flex-wrap items-center gap-2"><span class="font-semibold">' + esc(userById(s.clientId).name) + '</span>' + badge(s.status) +
+      '<span class="text-xs text-slate-500">' + esc(pkg.id) + '</span>' +
+      (s.status === 'Booked' && s.start <= state.clock ? '<span class="text-xs font-bold text-amber-700">Awaiting outcome</span>' : '') + '</div>';
+  }
+
+  function renderNeedsOutcome() {
+    const list = state.sessions.filter(s => s.status === 'Booked' && s.start <= state.clock).sort((a, b) => a.start - b.start);
+    return card(h2('Needs outcome', '<span class="text-xs text-slate-500">Booked sessions whose start time has passed</span>') +
+      (list.length
+        ? '<ul class="divide-y divide-slate-100">' + list.map(s =>
+            '<li class="py-2.5 flex flex-col md:flex-row md:items-center justify-between gap-2">' +
+              '<div><div class="text-sm font-semibold text-slate-600">' + esc(fmtDT(s.start)) + '</div>' + sessionLine(s) + '</div>' +
+              '<div class="flex flex-wrap gap-2">' + sessionButtons(s) + '</div></li>').join('') + '</ul>'
+        : '<p class="text-sm text-slate-500">Nothing to mark right now.</p>'), 'mb-5 ring-amber-300');
+  }
+
+  function renderDayView() {
+    const rows = rowsForDay(ui.schedDay);
+    const body = rows.length
+      ? '<ul class="divide-y divide-slate-100">' + rows.map(r =>
+          '<li class="py-3 grid md:grid-cols-[110px_110px_1fr_auto] gap-2 md:items-center">' +
+            '<div class="font-bold">' + esc(fmtTime(r.start)) + '</div>' +
+            '<div>' + badge(r.st) + '</div>' +
+            '<div class="space-y-1">' + (r.sessions.length ? r.sessions.map(sessionLine).join('') : '<span class="text-sm text-slate-400">No session</span>') + '</div>' +
+            '<div class="flex flex-wrap gap-2 md:justify-end">' + r.sessions.map(sessionButtons).join('') + slotButtons(r, false) + '</div>' +
+          '</li>').join('') + '</ul>'
+      : '<p class="text-sm text-slate-500 py-4">No slots or sessions on this day.</p>';
+    return body;
+  }
+
+  function renderWeekView() {
+    let cols = '';
+    for (let d = ui.schedDay; d < ui.schedDay + 7; d++) {
+      const rows = rowsForDay(d);
+      const isClockDay = d === dayOffsetOf(state.clock);
+      cols += '<div class="rounded-lg ring-1 ' + (isClockDay ? 'ring-orange-400 bg-orange-50' : 'ring-slate-200 bg-slate-50') + ' p-2 min-w-0">' +
+        '<button type="button" data-action="goto-day" data-id="' + d + '" class="w-full text-left font-bold text-sm mb-2 hover:text-orange-600">' + esc(fmtDay(at(d, 0))) + '</button>' +
+        (rows.length
+          ? '<ul class="space-y-1.5">' + rows.map(r => {
+              const b = r.sessions.find(s => s.status === 'Booked');
+              const shown = b || r.sessions[0];
+              return '<li class="bg-white rounded-md ring-1 ring-slate-200 p-2 text-xs space-y-1">' +
+                '<div class="flex items-center justify-between gap-1"><span class="font-semibold">' + esc(fmtTime(r.start)) + '</span>' + badge(r.st) + '</div>' +
+                (shown ? '<div class="text-slate-600 truncate">' + esc(userById(shown.clientId).name) + (b ? '' : ' · ' + esc(shown.status)) + '</div>' : '') +
+                (slotButtons(r, true) ? '<div>' + slotButtons(r, true) + '</div>' : '') +
+              '</li>';
+            }).join('') + '</ul>'
+          : '<p class="text-xs text-slate-400">No slots</p>') +
+      '</div>';
+    }
+    return '<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 gap-2">' + cols + '</div>';
+  }
+
+  function renderSchedule() {
+    const isDay = ui.schedMode === 'day';
+    const label = isDay ? fmtDay(at(ui.schedDay, 0)) : fmtDay(at(ui.schedDay, 0)) + ' – ' + fmtDay(at(ui.schedDay + 6, 0));
+    const toggle = '<div class="inline-flex rounded-md ring-1 ring-slate-300 overflow-hidden">' +
+      '<button type="button" data-action="mode-day" class="px-3 py-1.5 text-sm font-semibold ' + (isDay ? 'bg-slate-900 text-white' : 'bg-white') + '">Day</button>' +
+      '<button type="button" data-action="mode-week" class="px-3 py-1.5 text-sm font-semibold ' + (!isDay ? 'bg-slate-900 text-white' : 'bg-white') + '">Week</button></div>';
+    const nav = '<div class="flex flex-wrap items-center gap-2">' + toggle +
+      btn('← Prev', 'sched-prev', null, 'outline') + btn('Today', 'sched-today', null, 'outline') + btn('Next →', 'sched-next', null, 'outline') + '</div>';
+    return renderNeedsOutcome() +
+      card(h2((isDay ? 'Daily schedule: ' : 'Weekly schedule: ') + esc(label), nav) + (isDay ? renderDayView() : renderWeekView()));
+  }
+
+  function renderClientsTab() {
+    const clientCards = CLIENTS.map(c => {
+      const pkg = activePkg(c.id);
+      const next = state.sessions.filter(s => s.clientId === c.id && s.status === 'Booked' && s.start > state.clock).sort((a, b) => a.start - b.start)[0];
+      return '<div class="rounded-lg ring-1 ring-slate-200 p-4 bg-slate-50">' +
+        '<div class="flex items-center justify-between gap-2"><div class="font-bold">' + esc(c.name) + '</div>' + (pkg ? badge('Active') : '<span class="text-xs font-bold text-red-700">No Active package</span>') + '</div>' +
+        '<div class="text-xs text-slate-500 mb-3">' + esc(c.email) + ' · ' + esc(c.phone) + '</div>' +
+        (pkg
+          ? '<div class="grid grid-cols-3 gap-2 text-center">' +
+              '<div><div class="text-xl font-black">' + pkg.purchased + '</div><div class="text-[11px] text-slate-500 font-semibold">Purchased</div></div>' +
+              '<div><div class="text-xl font-black text-blue-700">' + sessionsRemaining(pkg) + '</div><div class="text-[11px] text-slate-500 font-semibold">Remaining</div></div>' +
+              '<div><div class="text-xl font-black text-orange-600">' + bookableBalance(pkg) + '</div><div class="text-[11px] text-slate-500 font-semibold">Bookable</div></div></div>'
+          : '<p class="text-sm text-slate-500">Cannot book until a new package is recorded.</p>') +
+        '<div class="text-xs text-slate-600 mt-3">Next session: <b>' + (next ? esc(fmtDT(next.start)) : 'none') + '</b></div>' +
+      '</div>';
+    }).join('');
+
+    const pkgRows = state.packages.slice().reverse().map(p =>
+      '<tr class="border-t border-slate-100">' +
+        '<td class="py-2 pr-3 font-semibold">' + esc(p.id) + '</td>' +
+        '<td class="py-2 pr-3">' + esc(userById(p.clientId).name) + '</td>' +
+        '<td class="py-2 pr-3 text-center">' + p.purchased + '</td>' +
+        '<td class="py-2 pr-3 text-center">' + sessionsRemaining(p) + '</td>' +
+        '<td class="py-2 pr-3 text-center">' + (p.status === 'Active' ? bookableBalance(p) : 0) + '</td>' +
+        '<td class="py-2 pr-3 whitespace-nowrap">' + esc(fmtDay(p.recordedAt)) + '</td>' +
+        '<td class="py-2">' + badge(p.status) + '</td></tr>').join('');
+
+    const form = h2('Record a package purchase') +
+      '<p class="text-sm text-slate-500 mb-3">A client can have only one Active package at a time. No payment is taken in this prototype.</p>' +
+      '<div class="flex flex-col sm:flex-row gap-3 sm:items-end">' +
+        '<div class="flex-1"><label for="pkgClient" class="block text-sm font-semibold mb-1">Client</label>' +
+          '<select id="pkgClient" class="w-full rounded-md border border-slate-300 px-3 py-2 bg-white">' +
+            CLIENTS.map(c => '<option value="' + c.id + '">' + esc(c.name) + (activePkg(c.id) ? ' (has Active package)' : ' (no Active package)') + '</option>').join('') +
+          '</select></div>' +
+        '<div><label for="pkgCount" class="block text-sm font-semibold mb-1">Sessions (1–10)</label>' +
+          '<input id="pkgCount" type="number" min="1" max="10" step="1" value="10" class="w-full sm:w-32 rounded-md border border-slate-300 px-3 py-2"></div>' +
+        btn('Record package', 'record-package', null, 'primary', 'py-2.5') +
+      '</div>';
+
+    return '<div class="space-y-5">' +
+      card(h2('Clients') + '<div class="grid md:grid-cols-3 gap-3">' + clientCards + '</div>') +
+      card(form) +
+      card(h2('Packages') + '<div class="overflow-x-auto"><table class="w-full text-sm"><thead><tr class="text-left text-xs uppercase text-slate-500">' +
+        '<th class="pb-2 pr-3">Package</th><th class="pb-2 pr-3">Client</th><th class="pb-2 pr-3 text-center">Purchased</th><th class="pb-2 pr-3 text-center">Remaining</th><th class="pb-2 pr-3 text-center">Bookable</th><th class="pb-2 pr-3">Recorded</th><th class="pb-2">Status</th>' +
+        '</tr></thead><tbody>' + pkgRows + '</tbody></table></div>') +
+    '</div>';
+  }
+
+  function renderTrainer() {
+    const tab = (id, label) => '<button type="button" data-action="tab" data-id="' + id + '" class="px-4 py-2 text-sm font-bold rounded-md ' +
+      (ui.trainerTab === id ? 'bg-slate-900 text-white' : 'bg-white ring-1 ring-slate-300 hover:bg-slate-50') + '">' + label + '</button>';
+    return '<div class="flex flex-wrap gap-2 mb-5">' + tab('schedule', 'Schedule') + tab('clients', 'Clients & Packages') + '</div>' +
+      (ui.trainerTab === 'schedule' ? renderSchedule() : renderClientsTab());
+  }
+
+  // ===================== RENDER: MODAL & ROOT =====================
+  function renderModal() {
+    const m = ui.modal;
+    if (!m) return '';
+    return '<div class="fixed inset-0 z-40 bg-slate-900/60 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="modalTitle">' +
+      '<div class="bg-white rounded-xl shadow-xl max-w-md w-full p-5">' +
+        '<h3 id="modalTitle" class="text-lg font-bold mb-2">' + esc(m.title) + '</h3>' +
+        '<div class="text-sm text-slate-700 mb-5">' + m.body + '</div>' +
+        '<div class="flex justify-end gap-2">' + btn('Go back', 'modal-cancel', null, 'outline') +
+          btn(esc(m.confirmLabel), 'modal-confirm', null, m.danger ? 'danger' : 'primary') + '</div>' +
+      '</div></div>';
+  }
+
+  function render() {
+    const user = currentUser();
+    let main;
+    if (!user) {
+      main = renderLogin();
+    } else {
+      main = '<main class="max-w-7xl mx-auto px-4 py-5">' + renderMessages() +
+        '<h1 class="text-2xl font-extrabold mb-4">' + (user.role === 'trainer' ? 'Trainer dashboard' : 'Hi, ' + esc(user.name.split(' ')[0])) + '</h1>' +
+        (user.role === 'trainer' ? renderTrainer() : renderClient(user)) + '</main>';
+    }
+    document.getElementById('app').innerHTML = renderHeader() + main + renderModal();
+  }
+
+  // ===================== EVENTS =====================
+  const handlers = {
+    'login': function () {
+      ui.userId = document.getElementById('loginUser').value;
+      ui.trainerTab = 'schedule';
+      ui.schedMode = 'day';
+      ui.schedDay = dayOffsetOf(state.clock);
+      render();
+    },
+    'logout': function () { ui.userId = null; ui.modal = null; render(); },
+    'clock-hour': function () { state.clock += HOUR; render(); },
+    'clock-day': function () { const d = new Date(state.clock); d.setDate(d.getDate() + 1); state.clock = d.getTime(); render(); },
+    'clock-reset': function () { state.clock = DEFAULT_CLOCK; render(); toast('Demo Clock reset', 'info'); },
+    'reset-data': function () {
+      state = seedState();
+      ui.modal = null;
+      ui.schedDay = dayOffsetOf(state.clock);
+      render();
+      toast('Demo data and clock reset', 'info');
+    },
+    'dismiss': function (id) { const m = state.messages.find(x => x.id === Number(id)); if (m) m.dismissed = true; render(); },
+    'book': bookSlot,
+    'client-cancel': clientCancel,
+    'trainer-cancel': trainerCancel,
+    'mark-completed': function (id) { markOutcome(id, 'Completed'); },
+    'mark-noshow': function (id) { markOutcome(id, 'No-Show'); },
+    'block': blockSlot,
+    'unblock': unblockSlot,
+    'record-package': recordPackage,
+    'tab': function (id) { ui.trainerTab = id; render(); },
+    'mode-day': function () { ui.schedMode = 'day'; render(); },
+    'mode-week': function () { ui.schedMode = 'week'; render(); },
+    'sched-prev': function () { ui.schedDay -= ui.schedMode === 'day' ? 1 : 7; render(); },
+    'sched-next': function () { ui.schedDay += ui.schedMode === 'day' ? 1 : 7; render(); },
+    'sched-today': function () { ui.schedDay = dayOffsetOf(state.clock); render(); },
+    'goto-day': function (id) { ui.schedDay = Number(id); ui.schedMode = 'day'; render(); },
+    'modal-cancel': closeModal,
+    'modal-confirm': function () {
+      const m = ui.modal;
+      ui.modal = null;
+      if (m && m.onConfirm) m.onConfirm();
+      render();
+    }
+  };
+
+  document.addEventListener('click', function (e) {
+    const el = e.target.closest('[data-action]');
+    if (!el) return;
+    const fn = handlers[el.dataset.action];
+    if (fn) fn(el.dataset.id);
+  });
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && ui.modal) closeModal();
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>
